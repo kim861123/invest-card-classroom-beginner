@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { makeStorage } from "./storage.mjs";
@@ -904,21 +905,44 @@ function svgQR(text) {
   lines.push("</svg>");
   return lines.join("");
 }
+const MEDIA_CACHE="public, max-age=31536000, immutable";
+const gzipCache=new Map();
+// 텍스트 자산(HTML/CSS/JS/SVG)만 gzip으로 압축해 전송합니다. 이미지·오디오는 이미 압축되어 있습니다.
+function sendStaticAsset(req,res,pathname,type,body,cache){
+  const text=/^(text\/|application\/(javascript|json|manifest\+json|xml)|image\/svg\+xml)/.test(type);
+  const gzip=text&&/\bgzip\b/i.test(String(req.headers["accept-encoding"]||""));
+  if(!gzip){
+    res.writeHead(200,{"Content-Type":type,"Cache-Control":cache});
+    res.end(body);
+    return true;
+  }
+  const key=pathname+":"+body.length;
+  let packed=gzipCache.get(key);
+  if(!packed){
+    if(gzipCache.size>40)gzipCache.clear();
+    packed=zlib.gzipSync(body,{level:9});
+    gzipCache.set(key,packed);
+  }
+  res.writeHead(200,{"Content-Type":type,"Cache-Control":cache,
+    "Content-Encoding":"gzip","Vary":"Accept-Encoding"});
+  res.end(packed);
+  return true;
+}
 function staticFile(req,res,pathname) {
   // 카드 리소스만 공개하고 DB/환경변수 경로 접근은 허용하지 않습니다.
   if (/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)\.(svg|png)$/i.test(pathname)) {
     const file = path.join(__dirname,"public",pathname.slice(1));
     if (fs.existsSync(file)) {
       res.writeHead(200,{"Content-Type":pathname.endsWith(".svg")?"image/svg+xml":"image/png",
-        "Cache-Control":"public, max-age=604800"});
+        "Cache-Control":MEDIA_CACHE});
       fs.createReadStream(file).on("error",()=>res.destroy()).pipe(res);return true;
     }
   }
-  // Optimized industry cards (separate 480px thumbnail and high-resolution artwork).
+  // Optimized industry cards: 240px WebP thumbnails and 800px WebP artwork.
   if (/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)(?:-thumb)?\.webp$/i.test(pathname)) {
     const file=path.join(__dirname,"public",pathname.slice(1));
     if(!fs.existsSync(file))return false;
-    res.writeHead(200,{"Content-Type":"image/webp","Cache-Control":"public, max-age=2592000"});
+    res.writeHead(200,{"Content-Type":"image/webp","Cache-Control":MEDIA_CACHE});
     fs.createReadStream(file).on("error",()=>res.destroy()).pipe(res);
     return true;
   }
@@ -926,7 +950,7 @@ function staticFile(req,res,pathname) {
   if (/^\/art\/article-(rates|geopolitics|energy|trade|health|tech|inflation-rise|inflation-cool|banks|midterm-stocks|market|yen-carry|hormuz)-(640|1200)\.webp$/.test(pathname)) {
     const file=path.join(__dirname,"public",pathname.slice(1));
     if(!fs.existsSync(file)) return false;
-    res.writeHead(200,{"Content-Type":"image/webp","Cache-Control":"public, max-age=86400"});
+    res.writeHead(200,{"Content-Type":"image/webp","Cache-Control":MEDIA_CACHE});
     res.end(fs.readFileSync(file));
     return true;
   }
@@ -976,11 +1000,11 @@ function staticFile(req,res,pathname) {
   };
   if (!map[pathname]) return false;
   const [file,type]=map[pathname];
-  // UI 및 코드 파일은 업데이트 직후 반영되도록 캐시하지 않습니다.
-  const cache=pathname.startsWith("/art/article-")?"public, max-age=604800":(pathname.startsWith("/icon-")?"public, max-age=3600":"no-store");
-  res.writeHead(200,{"Content-Type":type,"Cache-Control":cache});
-  res.end(fs.readFileSync(path.join(__dirname,"public",file)));
-  return true;
+  // V11: 카드·기사 이미지·아이콘은 파일명/버전 쿼리로 갱신되므로 브라우저가 1년간 재요청하지 않습니다.
+  // 수업 중 새로고침이 반복되어도 트래픽이 다시 나가지 않게 하는 핵심 설정입니다.
+  const media=pathname.startsWith("/art/")||pathname.startsWith("/icon-");
+  const cache=media?MEDIA_CACHE:"no-store";
+  return sendStaticAsset(req,res,pathname,type,fs.readFileSync(path.join(__dirname,"public",file)),cache);
 }
 const server=http.createServer((req,res)=>{
   secureHeaders(res);

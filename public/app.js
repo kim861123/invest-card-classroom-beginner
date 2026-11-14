@@ -311,9 +311,14 @@ function stat(label,num,hint="",cls=""){
   return `<div class="stat"><small>${h(label)}</small><strong class="${cls}">${num}</strong>${hint?`<div class="hint">${h(hint)}</div>`:""}</div>`;
 }
 // Optimized original card artwork: 480px previews (~50 KB each) and full-size WebP for zoom.
+// V11 트래픽 다이어트: 카드는 800px WebP(장당 110~140KB), 미니 카드는 240px WebP(20KB 안팎)를 받습니다.
+// WebP를 해석하지 못하는 브라우저만 800px 최적화 PNG(장당 500~600KB)로 자동 대체됩니다.
 const CARD_ASSET_VERSION="v3.5.13-card-webp";
-const cardPath = ticker => `/cards/${encodeURIComponent(ticker)}.png?v=${CARD_ASSET_VERSION}`;
-const cardFullPath = ticker => `/cards/${encodeURIComponent(ticker)}.png?v=${CARD_ASSET_VERSION}`;
+const CARD_WEBP_VERSION="v11-webp800";
+const cardPath = ticker => `/cards/${encodeURIComponent(ticker)}.webp?v=${CARD_WEBP_VERSION}`;
+const cardThumbPath = ticker => `/cards/${encodeURIComponent(ticker)}-thumb.webp?v=${CARD_WEBP_VERSION}`;
+const cardFullPath = ticker => `/cards/${encodeURIComponent(ticker)}.webp?v=${CARD_WEBP_VERSION}`;
+const cardPngPath = ticker => `/cards/${encodeURIComponent(ticker)}.png?v=${CARD_ASSET_VERSION}`;
 const DRAW_TOTAL=110;
 // 초급 전용: 경제 경험이 없는 학습자를 위한 단순한 4단계 안내
 function beginnerGuide(g) {
@@ -349,7 +354,7 @@ const drawOptions=[
 ];
 function drawArtStrip(g){
  return `<div class="draw-card-strip" aria-hidden="true">${g.sectors.map((s,i)=>`
-   <span class="draw-mini-card" style="--index:${i}"><img src="${cardPath(s.ticker)}" alt=""></span>`).join("")}</div>`;
+   <span class="draw-mini-card" style="--index:${i}"><img src="${cardThumbPath(s.ticker)}" alt=""></span>`).join("")}</div>`;
 }
 function drawIntro(g){
  return `<div class="draw-head">
@@ -381,7 +386,7 @@ function drawResult(g){
    </div>
    <div class="draw-result-grid">${rows.map((x,i)=>`
      <div class="draw-reveal-card" style="--index:${i}">
-       <img src="${cardPath(x.s.ticker)}" alt="${h(x.s.name)} 카드">
+       <img src="${cardThumbPath(x.s.ticker)}" alt="${h(x.s.name)} 카드">
        <span>${h(x.s.name)} <strong>${x.qty}장</strong></span>
      </div>`).join("")}</div>
    <div class="draw-finish-footer"><strong>총 ${g.team.cardCount}장</strong>
@@ -416,7 +421,7 @@ function prefetchCardArtwork(sectors){
   if(typeof ImageCtor!=="function")return;
   const urls=sectors
     .filter(s=>s&&typeof s.ticker==="string")
-    .map(s=>cardPath(s.ticker))
+    .map(s=>cardThumbPath(s.ticker))
     .filter(url=>url&&!warmCardUrls.has(url));
   urls.forEach(url=>warmCardUrls.add(url));
   let cursor=0,active=0;
@@ -1533,7 +1538,7 @@ function studentCollection(g){
   const cards=(g.sectors||[]).map(s=>{
     const count=Number(g.team?.holdings?.[s.id]||0);
     return `<article class="class-card-item">
-      <img src="${cardPath(s.ticker)}" alt="${h(s.name)} 산업 카드" width="120" height="168" loading="lazy" decoding="async">
+      <img src="${cardThumbPath(s.ticker)}" alt="${h(s.name)} 산업 카드" width="120" height="168" loading="lazy" decoding="async">
       <div><strong>${h(s.name)}</strong><span>${format(count)}장 보유</span>
       ${trading&&g.room.turnTrade?.isMyProposal&&availableMine(g,s.id)>0?`<button type="button" class="btn green" data-action="trade-card" data-id="${h(s.ticker)}">이 카드로 교환 제안</button>`:""}</div>
     </article>`;
@@ -1693,13 +1698,24 @@ document.addEventListener("load",event=>{
 },true);
 document.addEventListener("error",event=>{
   const img=event.target;
-  // If a partial deployment lacks optimized WebP, keep the game usable with its original PNG.
+  // V11: WebP를 못 읽는 브라우저만 같은 해상도의 최적화 PNG로 한 번 대체합니다. (무한 재시도 방지)
   const source=img?.getAttribute?.("src")||"";
-  const cardMatch=/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)(?:-thumb)?\.webp(?:\?.*)?$/i.exec(source);
-  if(cardMatch&&img.dataset.cardPngFallback!=="1"){
-    img.dataset.cardPngFallback="1";
-    img.src=`/cards/${cardMatch[1].toUpperCase()}.png`;
-    return;
+  const stage=img?.dataset?.cardImageFallback||"0";
+  if(stage==="0"){
+    const thumbMatch=/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)-thumb\.webp(?:\?.*)?$/i.exec(source);
+    const fullMatch=/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)\.webp(?:\?.*)?$/i.exec(source);
+    const pngMatch=/^\/cards\/(XLE|XLB|XLI|XLF|XLY|XLP|XLV|XLK|XLC|XLU|XLRE)\.png(?:\?.*)?$/i.exec(source);
+    if(thumbMatch||fullMatch){
+      img.dataset.cardImageFallback="1";
+      img.src=cardPngPath((thumbMatch||fullMatch)[1].toUpperCase());
+      return;
+    }
+    if(pngMatch){
+      // PNG까지 실패하면 카드가 비어 보이지 않도록 240px 썸네일을 보여 줍니다.
+      img.dataset.cardImageFallback="1";
+      img.src=cardThumbPath(pngMatch[1].toUpperCase());
+      return;
+    }
   }
   if(img?.matches?.(".sector-image img"))
     img.closest(".sector-image")?.classList.add("is-error");
@@ -1939,7 +1955,7 @@ document.addEventListener("click",async e=>{
     dialog.querySelectorAll("[data-action='draw']").forEach(button=>button.disabled=true);
     dialog.insertAdjacentHTML("beforeend",`<div class="draw-anim-overlay" role="status" aria-live="polite">
       <div class="draw-shuffle">
-        ${game.sectors.slice(0,5).map((s,i)=>`<img style="--index:${i}" src="${cardPath(s.ticker)}" alt="">`).join("")}
+        ${game.sectors.slice(0,5).map((s,i)=>`<img style="--index:${i}" src="${cardThumbPath(s.ticker)}" alt="">`).join("")}
       </div><strong>${id==="even"?"산업별 10장씩 배분 중":"110장 랜덤 카드 셔플 중"}</strong>
       <span>우리 팀 카드 구성을 확정하고 있습니다…</span></div>`);
     try{

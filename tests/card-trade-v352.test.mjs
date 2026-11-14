@@ -46,7 +46,8 @@ test("trade click errors are visible and offer form posts to /api/list",()=>{
   assert.match(app,/mutate\("\/api\/list",payload/);
 });
 test("card assets are cacheable and Safari collection requests become eager",()=>{
-  assert.match(server,/Cache-Control":"public, max-age=604800"/);
+  // V11: 카드 아트는 1년 immutable 캐시로 내려가 새로고침마다 트래픽이 다시 나가지 않습니다.
+  assert.match(server,/MEDIA_CACHE="public, max-age=31536000, immutable"/);
   assert.match(app,/function prioritizeCollectionImages\(details\)/);
   assert.match(app,/img\.loading="eager"/);
   assert.match(app,/image\.fetchPriority="low"/); assert.match(app,/fetchpriority="auto"/);
