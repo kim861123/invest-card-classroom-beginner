@@ -912,7 +912,7 @@ function sendStaticAsset(req,res,pathname,type,body,cache){
   const text=/^(text\/|application\/(javascript|json|manifest\+json|xml)|image\/svg\+xml)/.test(type);
   const gzip=text&&/\bgzip\b/i.test(String(req.headers["accept-encoding"]||""));
   if(!gzip){
-    res.writeHead(200,{"Content-Type":type,"Cache-Control":cache});
+    res.writeHead(200,{"Content-Type":type,"Cache-Control":cache,"Vary":"Accept-Encoding"});
     res.end(body);
     return true;
   }
