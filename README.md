@@ -1,5 +1,7 @@
 # INVEST PLAY EASY — 완전 초급 투자 카드 교환게임
 
+> **Vercel 배포(권장): [DEPLOY_VERCEL_KR.md](DEPLOY_VERCEL_KR.md)** — Render 대역폭 정지 이후 이전 절차
+
 **기존 고급판(V8)과 독립적인 별도 웹앱입니다.** 기존 운영 사이트나 기존 Supabase 게임 상태를 덮어쓰지 않습니다.
 
 ## 누구에게 맞나요?

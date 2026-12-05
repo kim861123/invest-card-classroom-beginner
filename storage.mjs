@@ -59,6 +59,13 @@ export function makeStorage({ backend = "local", directory = "runtime", env = pr
     }
     return snapshot;
   }
+  // 서버리스(Vercel)는 인스턴스마다 메모리 상태가 다르므로, 요청마다 가벼운 버전 확인으로
+  // 다른 인스턴스의 저장을 감지합니다.
+  async function version() {
+    const rows = await request("GET", "?id=eq.beginner-main&select=version");
+    if (!Array.isArray(rows) || rows.length !== 1) return null;
+    return Number.isInteger(rows[0].version) ? rows[0].version : null;
+  }
   return {
     kind: "supabase",
     async initialize(createState) {
@@ -83,7 +90,8 @@ export function makeStorage({ backend = "local", directory = "runtime", env = pr
         throw e;
       }
     },
-    reload
+    reload,
+    version
   };
 }
 
@@ -105,6 +113,8 @@ function localStorage(directory) {
       fs.writeFileSync(temp, JSON.stringify(snapshot), { mode: 0o600 });
       fs.renameSync(temp, file);
     },
-    async reload() { return JSON.parse(fs.readFileSync(file, "utf8")); }
+    async reload() { return JSON.parse(fs.readFileSync(file, "utf8")); },
+    // 로컬 저장소는 한 프로세스만 사용하므로 원격 버전 확인이 필요 없습니다.
+    async version() { return null; }
   };
 }

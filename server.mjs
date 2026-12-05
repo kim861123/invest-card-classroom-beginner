@@ -10,6 +10,19 @@ import { createRequire } from "node:module";
 import { makeStorage } from "./storage.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Vercel 같은 서버리스 환경에서는 상시 프로세스가 없습니다. 그때는 모듈을 불러오는 것만으로
+// 포트를 열거나 설정 오류로 프로세스를 끝내지 않고, 요청마다 저장소의 최신 상태를 확인합니다.
+const MAIN_ENTRY = (() => {
+  try { return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+  catch { return false; }
+})();
+const SERVERLESS = process.env.VERCEL === "1" || !MAIN_ENTRY;
+const CONFIG_ERROR = { message: "" };
+function failFast(message) {
+  console.error(message);
+  if (!SERVERLESS) process.exit(1);
+  CONFIG_ERROR.message = message;
+}
 const require = createRequire(import.meta.url);
 const QRCode = require("./vendor/QRCode");
 const QRErrorCorrectLevel = require("./vendor/QRCode/QRErrorCorrectLevel");
@@ -24,24 +37,33 @@ if (fs.existsSync(envFile)) {
 }
 const PASSWORD = process.env.TEACHER_PASSWORD || "";
 if (PASSWORD.length < 12 || PASSWORD.includes("여기에_") || PASSWORD === "change-me-please") {
-  console.error("설치 오류: .env 파일에 안전한 TEACHER_PASSWORD(12자 이상)를 설정하세요.");
-  process.exit(1);
+  failFast("설치 오류: .env 파일에 안전한 TEACHER_PASSWORD(12자 이상)를 설정하세요.");
 }
-// Render provides an HTTPS origin automatically; an explicit custom domain takes precedence.
+// Render/Vercel provides an HTTPS origin automatically; an explicit custom domain takes precedence.
 const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
 if (PUBLIC_BASE_URL && !/^https?:\/\//i.test(PUBLIC_BASE_URL)) {
-  console.error("PUBLIC_BASE_URL은 http(s) 주소여야 합니다.");
-  process.exit(1);
+  failFast("PUBLIC_BASE_URL은 http(s) 주소여야 합니다.");
+}
+// 프록시 뒤(Vercel)에서는 소켓이 TLS가 아니므로 x-forwarded-proto를 먼저 신뢰합니다.
+function requestProtocol(req) {
+  const forwarded = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (forwarded === "https" || forwarded === "http") return forwarded;
+  return req?.socket?.encrypted ? "https" : "http";
 }
 function joinUrl(req) {
-  const base = PUBLIC_BASE_URL ||
-    `${req.socket.encrypted ? "https" : "http"}://${req.headers.host}`;
+  const base = PUBLIC_BASE_URL || `${requestProtocol(req)}://${req.headers.host}`;
   return base + "/join";
 }
 const PORT = Number(process.env.PORT || "3000");
 const HOST = process.env.HOST || "0.0.0.0";
-const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || "runtime");
-const storage = makeStorage({backend: process.env.STORAGE_BACKEND || "local",directory:DATA_DIR});
+const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || (SERVERLESS ? os.tmpdir() : "runtime"));
+// 서버리스 기본 저장소는 Supabase입니다(배포 파일시스템은 읽기 전용이며 인스턴스마다 초기화됩니다).
+let storage = null, storageError = null;
+try {
+  storage = makeStorage({backend: process.env.STORAGE_BACKEND || (SERVERLESS ? "supabase" : "local"),directory:DATA_DIR});
+} catch (e) {
+  storageError = e;
+}
 const newsSource = JSON.parse(fs.readFileSync(path.join(__dirname, "data/historical_news_2019_2026.json"), "utf8"));
 const lessonConcepts = JSON.parse(fs.readFileSync(path.join(__dirname,"data/news_concepts_2019_2026.json"),"utf8"));
 // EASY V2 lesson content is server-only: quiz answer and reveal are never sent before allowed.
@@ -113,7 +135,7 @@ function serial(work) {
     try { return await work(); }
     catch (e) {
       // 실패한 변경은 직전 DB에 정상 기록된 상태로 되돌립니다.
-      state = structuredClone(savedState);
+      if (savedState) state = structuredClone(savedState);
       throw e;
     }
   });
@@ -161,12 +183,12 @@ function sessionFor(req) {
   const sess = state.sessions[hash(token)];
   return sess?.expiry > Date.now() && (sess.role!=="teacher" || sess.authVersion===authVersion) ? sess : null;
 }
-async function setSession(res, role, teamId) {
+async function setSession(res, role, teamId, req) {
   const token = crypto.randomBytes(32).toString("hex");
   state.sessions[hash(token)] = { role, teamId: teamId || null, expiry: Date.now() + sessionTTL,
     ...(role==="teacher"?{authVersion}:{}) };
   const secure = process.env.SECURE_COOKIES === "true" ||
-    PUBLIC_BASE_URL.startsWith("https://");
+    PUBLIC_BASE_URL.startsWith("https://") || requestProtocol(req) === "https";
   await commit();
   res.setHeader("Set-Cookie", `invest_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionTTL/1000}${secure ? "; Secure" : ""}`);
 }
@@ -412,6 +434,8 @@ function view(req) {
   const canTrade=state.phase==="trade";
   const payload = {
     version:state.version, role:role==="team" && !team ? "guest" : role,
+    // 서버리스(Vercel)는 인스턴스 간 실시간 푸시가 불가능하므로 짧은 주기 새로고침을 사용합니다.
+    realtime:!SERVERLESS,
     team:team ? {id:team.id,name:team.name,members:team.members,drawMode:team.drawMode||null,
       drawComplete: Boolean(team.drawMode)||state.phase!=="lobby",
       holdings:team.holdings,cash:0,cardCount:holdingCount(team),initialAsset:initialAsset(team),
@@ -886,12 +910,16 @@ function checkOrigin(req) {
   restricted(!allowed.includes(provided),"다른 출처의 요청은 차단됩니다.");
 }
 async function readBody(req) {
-  let content=""; 
-  for await (const chunk of req) {
-    content+=chunk.toString("utf8");
-    if (Buffer.byteLength(content)>20000) throw Object.assign(new Error("요청 본문이 너무 큽니다."),{status:413});
+  // 서버리스에서 저장 충돌(409)을 자동 재시도하려면 본문을 다시 읽을 수 있어야 합니다.
+  if (typeof req.__rawBody !== "string") {
+    let content="";
+    for await (const chunk of req) {
+      content+=chunk.toString("utf8");
+      if (Buffer.byteLength(content)>20000) throw Object.assign(new Error("요청 본문이 너무 큽니다."),{status:413});
+    }
+    req.__rawBody=content;
   }
-  try { return JSON.parse(content||"{}"); }
+  try { return JSON.parse(req.__rawBody||"{}"); }
   catch { throw Object.assign(new Error("JSON 형식이 잘못되었습니다."),{status:400}); }
 }
 function svgQR(text) {
@@ -1006,12 +1034,13 @@ function staticFile(req,res,pathname) {
   const cache=media?MEDIA_CACHE:"no-store";
   return sendStaticAsset(req,res,pathname,type,fs.readFileSync(path.join(__dirname,"public",file)),cache);
 }
-const server=http.createServer((req,res)=>{
+async function handleRequest(req,res){
   secureHeaders(res);
   // 읽기 요청은 Supabase 쓰기 대기열을 막지 않습니다.
   // 상태 변경(POST)은 직렬 처리하여 수량 초과·이중 수락을 방지합니다.
   const dispatch = async () => {
-    if(req.method!=="GET") await processTimer();
+    await prepareRequest();
+    if(req.method!=="GET" || SERVERLESS) await processTimer();
     const url=new URL(req.url,`http://${req.headers.host||"localhost"}`);
     const pathname=url.pathname;
     if (req.method==="GET" && staticFile(req,res,pathname)) return;
@@ -1027,6 +1056,8 @@ const server=http.createServer((req,res)=>{
     }
 
     if (pathname==="/api/events" && req.method==="GET") {
+      // 서버리스에서는 이벤트 스트림을 유지할 수 없으므로 클라이언트가 주기 새로고침으로 전환합니다.
+      if(SERVERLESS) return send(res,200,{ok:true,realtime:false});
       const s=sessionFor(req);
       restricted(!s,"로그인 후에 연결할 수 있습니다.");
       res.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8",
@@ -1065,7 +1096,7 @@ const server=http.createServer((req,res)=>{
       const expected=crypto.createHash("sha256").update(PASSWORD).digest();
       const got=crypto.createHash("sha256").update(body.password).digest();
       restricted(!crypto.timingSafeEqual(expected,got),"비밀번호가 올바르지 않습니다.");
-      await setSession(res,"teacher");
+      await setSession(res,"teacher",null,req);
       return send(res,200,{ok:true});
     }
     if (pathname==="/api/join") {
@@ -1087,7 +1118,7 @@ const server=http.createServer((req,res)=>{
       const team={id:crypto.randomUUID(),name,members,drawMode:null,holdings,
    initialAsset:INITIAL_ASSET,initialHoldings:structuredClone(holdings),joinedAt:new Date().toISOString()};
       state.participants.push(team);
-      await setSession(res,"team",team.id);
+      await setSession(res,"team",team.id,req);
       return send(res,200,{ok:true});
     }
     if (pathname==="/api/team") {
@@ -1204,25 +1235,72 @@ const server=http.createServer((req,res)=>{
     }
     return error(res,404,"해당 경로가 없습니다.");
   };
-  const pending=req.method==="GET" ? Promise.resolve().then(dispatch) : serial(dispatch);
+  // 서버리스는 인스턴스마다 메모리 상태가 달라 모든 요청을 한 줄로 세우고,
+  // 다른 인스턴스가 먼저 저장한 충돌(409)은 최신 상태를 다시 읽은 뒤 재시도합니다.
+  const pending = SERVERLESS
+    ? serial(() => withConflictRetry(dispatch))
+    : req.method==="GET" ? Promise.resolve().then(dispatch) : serial(dispatch);
   pending.catch(e => {
     console.error(e.status ? "요청 거절: " + e.message : e);
     if (!res.headersSent) error(res, e.status || 503, e.status ? e.message : "저장소 연결 또는 서버 처리 오류입니다. 잠시 후 다시 시도하세요.");
     else if(!res.writableEnded)res.end();
   });
-});
+}
+const server=http.createServer(handleRequest);
+if (!SERVERLESS) {
 setInterval(() => {
   serial(async () => { await processTimer(); await cleanSessions(); })
     .catch(e => console.error("timer", e));
 }, 1000).unref();
 setInterval(()=>{ for(const res of sockets) { try {res.write(": heartbeat\n\n");} catch{sockets.delete(res);} } },20000).unref();
+}
+let bootPromise = null;
+async function ensureState() {
+  if (state) return;
+  if (!bootPromise) {
+    bootPromise = (async () => {
+      if (storageError) throw storageError;
+      state = await storage.initialize(newState);
+      savedState = structuredClone(state);
+    })().finally(() => { bootPromise = null; });
+  }
+  await bootPromise;
+}
+async function prepareRequest() {
+  if (CONFIG_ERROR.message) throw Object.assign(new Error(CONFIG_ERROR.message), {status:500});
+  if (storageError) throw storageError;
+  await ensureState();
+  if (!SERVERLESS) return;
+  // 다른 인스턴스가 저장한 새 버전이 있으면 전체 상태를 다시 읽습니다(가벼운 버전 확인 1회).
+  if (typeof storage.version === "function") {
+    let remote = null;
+    try { remote = await storage.version(); }
+    catch (e) { console.error("상태 버전 확인 실패:", e.message); }
+    if (remote !== null && remote !== undefined && remote !== state.version) {
+      state = await storage.reload();
+      savedState = structuredClone(state);
+    }
+  }
+  await cleanSessions();
+}
+async function withConflictRetry(dispatch) {
+  const attempts = SERVERLESS ? 3 : 1;
+  for (let i = 0; i < attempts; i++) {
+    try { return await dispatch(); }
+    catch (e) {
+      if (e?.code !== "CONCURRENT_UPDATE" || i === attempts - 1) throw e;
+      await new Promise(resolve => setTimeout(resolve, 40 + i * 70 + Math.random() * 60));
+    }
+  }
+}
+// 테스트·서버리스 진입점에서 사용하는 공개 이름입니다.
+export { handleRequest, ensureState };
 async function boot() {
-  state = await storage.initialize(newState);
-  savedState = structuredClone(state);
+  await ensureState();
   server.listen(PORT, HOST, () =>
     console.log(`투자 카드 교환게임 실행: http://localhost:${PORT} / 저장소: ${storage.kind}`));
 }
-boot().catch(e => {
+if (MAIN_ENTRY) boot().catch(e => {
   console.error("게임 상태 로딩 실패. Supabase URL, 서비스 역할 키, 테이블 SQL을 확인하세요.", e.message);
   process.exit(1);
 });

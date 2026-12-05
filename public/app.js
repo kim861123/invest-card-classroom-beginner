@@ -97,6 +97,9 @@ async function refresh(force=false){
 function connectStream(){
   if(source){source.close();source=null;}
   if(!game||game.role==="guest")return;
+  // 서버리스(Vercel)는 인스턴스마다 연결이 달라 실시간 스트림을 유지할 수 없으므로
+  // 서버가 realtime:false를 보내면 짧은 주기 새로고침만 사용합니다.
+  if(game.realtime===false)return;
   source=new EventSource("/api/events");
   source.addEventListener("update",scheduleRefresh);
   source.onerror=()=>{}; // EventSource reconnects automatically; polling is the fallback.
@@ -2058,7 +2061,7 @@ document.addEventListener("click",e=>{
 },true);
 refresh(true).then(()=>connectStream());
 setInterval(tickCountdown,1000);
-setInterval(()=>{if(!document.hidden)scheduleRefresh();},12000);
+setInterval(()=>{if(!document.hidden)scheduleRefresh();},game&&game.realtime===false?6000:12000);
 window.addEventListener("online",scheduleRefresh);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)scheduleRefresh();});
 if("serviceWorker" in navigator && (location.protocol==="https:"||location.hostname==="localhost"||location.hostname==="127.0.0.1")){
