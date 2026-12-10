@@ -208,7 +208,9 @@ function restricted(condition, message="접근 권한이 없습니다.") {
   if (condition) throw Object.assign(new Error(message), {status:403});
 }
 function limit(req, key, maximum=9) {
-  const ip = String(req.socket.remoteAddress || "local"); // do not trust X-Forwarded-For
+  // Vercel 서버리스에서는 req.socket이 null이므로 remoteAddress를 읽을 수 없습니다.
+  // 플랫폼이 직접 설정하는 x-real-ip만 대체값으로 쓰고, 클라이언트가 넣을 수 있는 X-Forwarded-For는 신뢰하지 않습니다.
+  const ip = String(req.socket?.remoteAddress || req.headers["x-real-ip"] || "local");
   const k = `${key}:${ip}`;
   const now=Date.now(), old=attempts.get(k) || {count:0,reset:now+600000};
   const value = old.reset < now ? {count:1,reset:now+600000} : {count:old.count+1,reset:old.reset};
